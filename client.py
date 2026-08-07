@@ -11,9 +11,10 @@ import secrets
 import re
 import sqlite3
 import ipaddress
-import socket
 import uuid
 from pathlib import Path
+from collections import deque
+
 from cryptography.hazmat.primitives.asymmetric import x25519, ed25519
 from cryptography.hazmat.primitives.serialization import PublicFormat, Encoding, PrivateFormat, NoEncryption
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -26,6 +27,7 @@ if os.name == "nt":
 BASE = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 DOWNLOADS = BASE / "downloads"
 DOWNLOADS.mkdir(exist_ok=True)
+
 CONFIG_PATH = BASE / "config.json"
 IDENTITY_PATH = BASE / "identity.key"
 NODE_KEY_PATH = BASE / "node_server.key"
@@ -43,12 +45,15 @@ C_RESET = "\033[0m"
 
 MAX_FRAME = 1024 * 1024
 MAX_RELAY_BODY = 700 * 1024
+MAX_TEXT = 128 * 1024
 MAX_FILE_SIZE = 512 * 1024 * 1024
 FILE_CHUNK = 96 * 1024
 MAX_SKIP = 1000
 MAX_SKIPPED_KEYS = 4000
 HANDSHAKE_TTL = 180
 PROTOCOL_VERSION = 1
+NODE_RATE_WINDOW = 10
+NODE_RATE_LIMIT = 1500
 
 WORDLIST = [
     "acid","apex","arch","atom","bark","beam","beta","bird",
@@ -83,7 +88,8 @@ def b64e(data):
 
 def b64d(text):
     return base64.b64decode(
-        text.encode() if isinstance(text, str) else text
+        text.encode() if isinstance(text, str) else text,
+        validate=True
     )
 
 
@@ -104,7 +110,7 @@ def kdf_rk(root_key, dh_out):
     out = hkdf(
         root_key,
         dh_out,
-        b"Nios-DoubleRatchet-RK",
+        b"Nios-DoubleRatchet-RK-v1",
         64
     )
     return out[:32], out[32:]
@@ -209,16 +215,14 @@ def unique_download_path(name):
         if not candidate.exists():
             return candidate
 
-    return DOWNLOADS / (
-        f"{stem}_{uuid.uuid4().hex[:8]}{suffix}"
-    )
+    return DOWNLOADS / f"{stem}_{uuid.uuid4().hex[:8]}{suffix}"
 
 
 def sas_words(key):
     data = hkdf(
         None,
         key,
-        b"Nios-SAS",
+        b"Nios-SAS-v1",
         8
     )
 
@@ -273,11 +277,10 @@ class ReplayCache:
         now = time.time()
         old = self.items.get(key)
 
-        self.items[key] = now
+        if old is not None and now - old < HANDSHAKE_TTL:
+            return False
 
-        if old is not None:
-            if now - old < HANDSHAKE_TTL:
-                return False
+        self.items[key] = now
 
         if len(self.items) > 5000:
             cutoff = now - HANDSHAKE_TTL * 2
@@ -295,44 +298,27 @@ async def read_exact(reader, n):
     return await reader.readexactly(n)
 
 
-async def write_frame(
-    writer,
-    obj,
-    max_size=MAX_FRAME
-):
+async def write_frame(writer, obj, max_size=MAX_FRAME):
     raw = canonical(obj)
 
     if len(raw) > max_size:
-        raise ValueError(
-            "frame too large"
-        )
+        raise ValueError("frame too large")
 
     writer.write(
-        len(raw).to_bytes(
-            4,
-            "big"
-        ) + raw
+        len(raw).to_bytes(4, "big") + raw
     )
 
     await writer.drain()
 
 
-async def read_frame(
-    reader,
-    max_size=MAX_FRAME
-):
+async def read_frame(reader, max_size=MAX_FRAME):
     size = int.from_bytes(
-        await read_exact(
-            reader,
-            4
-        ),
+        await read_exact(reader, 4),
         "big"
     )
 
     if size <= 0 or size > max_size:
-        raise ValueError(
-            "invalid frame size"
-        )
+        raise ValueError("invalid frame size")
 
     raw = await read_exact(
         reader,
@@ -344,11 +330,7 @@ async def read_frame(
     )
 
 
-async def open_stream(
-    host,
-    port,
-    proxy=None
-):
+async def open_stream(host, port, proxy=None):
     if not proxy or not proxy.get("enabled"):
         return await asyncio.open_connection(
             host,
@@ -363,13 +345,8 @@ async def open_stream(
         )
     )
 
-    user = proxy.get(
-        "username"
-    ) or ""
-
-    password = proxy.get(
-        "password"
-    ) or ""
+    user = proxy.get("username") or ""
+    password = proxy.get("password") or ""
 
     reader, writer = await asyncio.open_connection(
         phost,
@@ -399,29 +376,19 @@ async def open_stream(
     if response[0] != 5 or response[1] == 255:
         writer.close()
         await writer.wait_closed()
-
-        raise ConnectionError(
-            "SOCKS5 negotiation failed"
-        )
+        raise ConnectionError("SOCKS5 negotiation failed")
 
     if response[1] == 2:
         ub = user.encode()
         pb = password.encode()
 
         if len(ub) > 255 or len(pb) > 255:
-            raise ValueError(
-                "SOCKS5 credentials too long"
-            )
+            raise ValueError("SOCKS5 credentials too long")
 
         writer.write(
-            bytes([
-                1,
-                len(ub)
-            ]) +
+            bytes([1, len(ub)]) +
             ub +
-            bytes([
-                len(pb)
-            ]) +
+            bytes([len(pb)]) +
             pb
         )
 
@@ -435,15 +402,10 @@ async def open_stream(
         if auth_response != b"\x01\x00":
             writer.close()
             await writer.wait_closed()
-
-            raise ConnectionError(
-                "SOCKS5 authentication failed"
-            )
+            raise ConnectionError("SOCKS5 authentication failed")
 
     try:
-        ip = ipaddress.ip_address(
-            host
-        )
+        ip = ipaddress.ip_address(host)
 
         if ip.version == 4:
             atyp = 1
@@ -453,28 +415,19 @@ async def open_stream(
             address = ip.packed
 
     except ValueError:
-        hb = host.encode()
+        hb = host.encode("idna")
 
         if len(hb) > 255:
-            raise ValueError(
-                "host too long"
-            )
+            raise ValueError("host too long")
 
         atyp = 3
-        address = bytes([
-            len(hb)
-        ]) + hb
+        address = bytes([len(hb)]) + hb
 
     writer.write(
         b"\x05\x01\x00" +
-        bytes([
-            atyp
-        ]) +
+        bytes([atyp]) +
         address +
-        int(port).to_bytes(
-            2,
-            "big"
-        )
+        int(port).to_bytes(2, "big")
     )
 
     await writer.drain()
@@ -487,16 +440,10 @@ async def open_stream(
     if head[0] != 5 or head[1] != 0:
         writer.close()
         await writer.wait_closed()
-
-        raise ConnectionError(
-            f"SOCKS5 connect failed: {head[1]}"
-        )
+        raise ConnectionError(f"SOCKS5 connect failed: {head[1]}")
 
     if head[3] == 1:
-        await read_exact(
-            reader,
-            4
-        )
+        await read_exact(reader, 4)
 
     elif head[3] == 3:
         ln = (
@@ -518,9 +465,7 @@ async def open_stream(
         )
 
     else:
-        raise ConnectionError(
-            "invalid SOCKS5 address"
-        )
+        raise ConnectionError("invalid SOCKS5 address")
 
     await read_exact(
         reader,
@@ -531,26 +476,17 @@ async def open_stream(
 
 
 class SecureStream:
-    def __init__(
-        self,
-        reader,
-        writer,
-        key
-    ):
+    def __init__(self, reader, writer, key):
         self.reader = reader
         self.writer = writer
         self.key = key
         self.send_lock = asyncio.Lock()
 
     async def send(self, obj):
-        raw = canonical(
-            obj
-        )
+        raw = canonical(obj)
 
         if len(raw) > MAX_FRAME:
-            raise ValueError(
-                "secure frame too large"
-            )
+            raise ValueError("secure frame too large")
 
         encrypted = aead_encrypt(
             self.key,
@@ -577,13 +513,8 @@ class SecureStream:
             "big"
         )
 
-        if (
-            size <= 28 or
-            size > MAX_FRAME + 64
-        ):
-            raise ValueError(
-                "invalid secure frame size"
-            )
+        if size <= 28 or size > MAX_FRAME + 128:
+            raise ValueError("invalid secure frame size")
 
         encrypted = await read_exact(
             self.reader,
@@ -596,9 +527,7 @@ class SecureStream:
         )
 
         if len(raw) > MAX_FRAME:
-            raise ValueError(
-                "secure frame too large"
-            )
+            raise ValueError("secure frame too large")
 
         return json.loads(
             raw.decode()
@@ -613,11 +542,7 @@ class SecureStream:
             pass
 
 
-async def node_client_handshake(
-    reader,
-    writer,
-    node_pub
-):
+async def node_client_handshake(reader, writer, node_pub):
     private_key = x25519.X25519PrivateKey.generate()
 
     public_key = (
@@ -629,10 +554,7 @@ async def node_client_handshake(
         )
     )
 
-    writer.write(
-        public_key
-    )
-
+    writer.write(public_key)
     await writer.drain()
 
     response = await read_exact(
@@ -655,7 +577,7 @@ async def node_client_handshake(
     handshake_key = hkdf(
         None,
         shared1,
-        b"Nios-Node-Handshake"
+        b"Nios-Node-Handshake-v1"
     )
 
     ephemeral_pub = aead_decrypt(
@@ -664,9 +586,7 @@ async def node_client_handshake(
     )
 
     if len(ephemeral_pub) != 32:
-        raise ConnectionError(
-            "node handshake failed"
-        )
+        raise ConnectionError("node handshake failed")
 
     ephemeral_key = (
         x25519
@@ -683,7 +603,7 @@ async def node_client_handshake(
     session_key = hkdf(
         None,
         shared1 + shared2,
-        b"Nios-Node-Transport"
+        b"Nios-Node-Transport-v1"
     )
 
     return SecureStream(
@@ -693,11 +613,7 @@ async def node_client_handshake(
     )
 
 
-async def node_server_handshake(
-    reader,
-    writer,
-    static_private
-):
+async def node_server_handshake(reader, writer, static_private):
     client_pub = await read_exact(
         reader,
         32
@@ -718,14 +634,10 @@ async def node_server_handshake(
     handshake_key = hkdf(
         None,
         shared1,
-        b"Nios-Node-Handshake"
+        b"Nios-Node-Handshake-v1"
     )
 
-    ephemeral_private = (
-        x25519
-        .X25519PrivateKey
-        .generate()
-    )
+    ephemeral_private = x25519.X25519PrivateKey.generate()
 
     shared2 = ephemeral_private.exchange(
         client_key
@@ -752,7 +664,7 @@ async def node_server_handshake(
     session_key = hkdf(
         None,
         shared1 + shared2,
-        b"Nios-Node-Transport"
+        b"Nios-Node-Transport-v1"
     )
 
     return SecureStream(
@@ -762,20 +674,27 @@ async def node_server_handshake(
     )
 
 
+class NodeRate:
+    def __init__(self):
+        self.times = deque()
+
+    def allow(self):
+        now = time.monotonic()
+
+        while self.times and now - self.times[0] > NODE_RATE_WINDOW:
+            self.times.popleft()
+
+        if len(self.times) >= NODE_RATE_LIMIT:
+            return False
+
+        self.times.append(now)
+        return True
+
+
 class NodeServer:
-    def __init__(
-        self,
-        key_path=NODE_KEY_PATH,
-        db_path=NODE_DB_PATH
-    ):
-        self.key_path = Path(
-            key_path
-        )
-
-        self.db_path = Path(
-            db_path
-        )
-
+    def __init__(self, key_path=NODE_KEY_PATH, db_path=NODE_DB_PATH):
+        self.key_path = Path(key_path)
+        self.db_path = Path(db_path)
         self.static_private = self.load_key()
         self.clients = {}
         self.server = None
@@ -795,11 +714,7 @@ class NodeServer:
                 )
             )
 
-        private_key = (
-            x25519
-            .X25519PrivateKey
-            .generate()
-        )
+        private_key = x25519.X25519PrivateKey.generate()
 
         raw = private_key.private_bytes(
             Encoding.Raw,
@@ -807,9 +722,12 @@ class NodeServer:
             NoEncryption()
         )
 
-        self.key_path.write_bytes(
-            raw
+        tmp = self.key_path.with_suffix(
+            self.key_path.suffix + ".tmp"
         )
+
+        tmp.write_bytes(raw)
+        os.replace(tmp, self.key_path)
 
         if os.name != "nt":
             try:
@@ -852,11 +770,7 @@ class NodeServer:
 
             db.commit()
 
-    def bind_identity(
-        self,
-        peer_id,
-        pub_b64
-    ):
+    def bind_identity(self, peer_id, pub_b64):
         with self.db_lock:
             with sqlite3.connect(
                 self.db_path,
@@ -868,15 +782,10 @@ class NodeServer:
 
                 row = db.execute(
                     "SELECT pub FROM users WHERE peer_id=?",
-                    (
-                        peer_id,
-                    )
+                    (peer_id,)
                 ).fetchone()
 
-                if (
-                    row and
-                    row[0] != pub_b64
-                ):
+                if row and row[0] != pub_b64:
                     db.rollback()
                     return False
 
@@ -893,30 +802,21 @@ class NodeServer:
                         (
                             peer_id,
                             pub_b64,
-                            int(
-                                time.time()
-                            )
+                            int(time.time())
                         )
                     )
 
                 db.commit()
-
                 return True
 
-    async def start(
-        self,
-        host="0.0.0.0",
-        port=7234
-    ):
+    async def start(self, host="0.0.0.0", port=7234):
         if self.server:
             return self.server
 
-        self.server = (
-            await asyncio.start_server(
-                self.handle_client,
-                host,
-                int(port)
-            )
+        self.server = await asyncio.start_server(
+            self.handle_client,
+            host,
+            int(port)
         )
 
         return self.server
@@ -924,9 +824,7 @@ class NodeServer:
     async def stop(self):
         if self.server:
             self.server.close()
-
             await self.server.wait_closed()
-
             self.server = None
 
         for entry in list(
@@ -939,13 +837,10 @@ class NodeServer:
 
         self.clients.clear()
 
-    async def handle_client(
-        self,
-        reader,
-        writer
-    ):
+    async def handle_client(self, reader, writer):
         peer_id = None
         stream = None
+        rate = NodeRate()
 
         try:
             stream = await asyncio.wait_for(
@@ -963,9 +858,7 @@ class NodeServer:
             )
 
             if init.get("action") != "auth_init":
-                raise ConnectionError(
-                    "auth_init required"
-                )
+                raise ConnectionError("auth_init required")
 
             pub_b64 = init.get(
                 "pub",
@@ -979,40 +872,23 @@ class NodeServer:
                 )
             )
 
-            pub = b64d(
-                pub_b64
-            )
+            pub = b64d(pub_b64)
 
             if len(pub) != 32:
-                raise ConnectionError(
-                    "bad identity key"
-                )
+                raise ConnectionError("bad identity key")
 
             peer_id = init.get(
                 "peer_id",
                 ""
             )
 
-            if (
-                peer_id_from_pub(
-                    pub
-                ) != peer_id
-            ):
-                raise ConnectionError(
-                    "peer id mismatch"
-                )
+            if peer_id_from_pub(pub) != peer_id:
+                raise ConnectionError("peer id mismatch")
 
-            if (
-                p2p_port < 0 or
-                p2p_port > 65535
-            ):
-                raise ConnectionError(
-                    "bad p2p port"
-                )
+            if p2p_port < 0 or p2p_port > 65535:
+                raise ConnectionError("bad p2p port")
 
-            challenge = secrets.token_hex(
-                32
-            )
+            challenge = secrets.token_hex(32)
 
             await stream.send({
                 "type": "challenge",
@@ -1025,9 +901,7 @@ class NodeServer:
             )
 
             if response.get("action") != "auth_resp":
-                raise ConnectionError(
-                    "auth_resp required"
-                )
+                raise ConnectionError("auth_resp required")
 
             signed = {
                 "type": "node_auth",
@@ -1049,17 +923,12 @@ class NodeServer:
                 peer_id,
                 pub_b64
             ):
-                raise ConnectionError(
-                    "identity conflict"
-                )
+                raise ConnectionError("identity conflict")
 
             remote = (
                 writer.get_extra_info(
                     "peername"
-                ) or (
-                    "",
-                    0
-                )
+                ) or ("", 0)
             )
 
             old = self.clients.get(
@@ -1068,9 +937,7 @@ class NodeServer:
 
             if old:
                 try:
-                    await old[
-                        "stream"
-                    ].close()
+                    await old["stream"].close()
                 except Exception:
                     pass
 
@@ -1085,13 +952,18 @@ class NodeServer:
 
             await stream.send({
                 "type": "system",
-                "text": (
-                    f"Session ID:{peer_id}"
-                )
+                "text": f"Session ID:{peer_id}"
             })
+
+            print(
+                f"[+] {peer_id} connected from {remote[0]}"
+            )
 
             while True:
                 message = await stream.recv()
+
+                if not rate.allow():
+                    raise ConnectionError("rate limit exceeded")
 
                 action = message.get(
                     "action"
@@ -1117,14 +989,10 @@ class NodeServer:
                             body.encode()
                         ) > MAX_RELAY_BODY
                     ):
-                        raise ValueError(
-                            "relay body too large"
-                        )
+                        raise ValueError("relay body too large")
 
-                    target_entry = (
-                        self.clients.get(
-                            target
-                        )
+                    target_entry = self.clients.get(
+                        target
                     )
 
                     if target_entry:
@@ -1160,10 +1028,8 @@ class NodeServer:
                         ""
                     )
 
-                    target_entry = (
-                        self.clients.get(
-                            target
-                        )
+                    target_entry = self.clients.get(
+                        target
                     )
 
                     if (
@@ -1202,21 +1068,15 @@ class NodeServer:
                     })
 
                 else:
-                    raise ValueError(
-                        "unknown node action"
-                    )
+                    raise ValueError("unknown node action")
 
-        except (
-            asyncio.IncompleteReadError,
-            ConnectionError,
-            ValueError,
-            json.JSONDecodeError,
-            TimeoutError
-        ):
+        except asyncio.IncompleteReadError:
             pass
 
-        except Exception:
-            pass
+        except Exception as exc:
+            print(
+                f"[!] Node client error {peer_id or '?'}: {exc}"
+            )
 
         finally:
             if (
@@ -1231,6 +1091,11 @@ class NodeServer:
                 self.clients.pop(
                     peer_id,
                     None
+                )
+
+            if peer_id:
+                print(
+                    f"[-] {peer_id} disconnected"
                 )
 
             if stream:
@@ -1274,12 +1139,7 @@ class DoubleRatchet:
         self.sid = sid
 
     @classmethod
-    def responder(
-        cls,
-        shared_secret,
-        ratchet_private,
-        sid
-    ):
+    def responder(cls, shared_secret, ratchet_private, sid):
         return cls(
             shared_secret,
             ratchet_private,
@@ -1294,17 +1154,8 @@ class DoubleRatchet:
         )
 
     @classmethod
-    def initiator(
-        cls,
-        shared_secret,
-        peer_ratchet_public,
-        sid
-    ):
-        dhs = (
-            x25519
-            .X25519PrivateKey
-            .generate()
-        )
+    def initiator(cls, shared_secret, peer_ratchet_public, sid):
+        dhs = x25519.X25519PrivateKey.generate()
 
         peer = (
             x25519
@@ -1346,12 +1197,8 @@ class DoubleRatchet:
 
         return DoubleRatchet(
             self.root_key,
-            (
-                x25519
-                .X25519PrivateKey
-                .from_private_bytes(
-                    private_raw
-                )
+            x25519.X25519PrivateKey.from_private_bytes(
+                private_raw
             ),
             self.dhr_public,
             self.cks,
@@ -1359,9 +1206,7 @@ class DoubleRatchet:
             self.ns,
             self.nr,
             self.pn,
-            dict(
-                self.skipped
-            ),
+            dict(self.skipped),
             self.sid
         )
 
@@ -1375,26 +1220,16 @@ class DoubleRatchet:
             )
         )
 
-    def skip_message_keys(
-        self,
-        until
-    ):
+    def skip_message_keys(self, until):
         if until < self.nr:
             return
 
-        if (
-            until - self.nr >
-            MAX_SKIP
-        ):
-            raise ValueError(
-                "too many skipped messages"
-            )
+        if until - self.nr > MAX_SKIP:
+            raise ValueError("too many skipped messages")
 
         if self.ckr is None:
             if until != self.nr:
-                raise ValueError(
-                    "receiving chain unavailable"
-                )
+                raise ValueError("receiving chain unavailable")
 
             return
 
@@ -1414,16 +1249,9 @@ class DoubleRatchet:
 
             self.nr += 1
 
-            if (
-                len(
-                    self.skipped
-                ) >
-                MAX_SKIPPED_KEYS
-            ):
+            while len(self.skipped) > MAX_SKIPPED_KEYS:
                 oldest = next(
-                    iter(
-                        self.skipped
-                    )
+                    iter(self.skipped)
                 )
 
                 self.skipped.pop(
@@ -1431,10 +1259,7 @@ class DoubleRatchet:
                     None
                 )
 
-    def dh_ratchet(
-        self,
-        peer_dh
-    ):
+    def dh_ratchet(self, peer_dh):
         self.pn = self.ns
         self.ns = 0
         self.nr = 0
@@ -1448,46 +1273,27 @@ class DoubleRatchet:
             )
         )
 
-        (
-            self.root_key,
-            self.ckr
-        ) = kdf_rk(
+        self.root_key, self.ckr = kdf_rk(
             self.root_key,
             self.dhs_private.exchange(
                 peer
             )
         )
 
-        self.dhs_private = (
-            x25519
-            .X25519PrivateKey
-            .generate()
-        )
+        self.dhs_private = x25519.X25519PrivateKey.generate()
 
-        (
-            self.root_key,
-            self.cks
-        ) = kdf_rk(
+        self.root_key, self.cks = kdf_rk(
             self.root_key,
             self.dhs_private.exchange(
                 peer
             )
         )
 
-    def encrypt(
-        self,
-        message_type,
-        payload
-    ):
+    def encrypt(self, message_type, payload):
         if self.cks is None:
-            raise RuntimeError(
-                "sending chain is not ready"
-            )
+            raise RuntimeError("sending chain is not ready")
 
-        (
-            self.cks,
-            message_key
-        ) = kdf_ck(
+        self.cks, message_key = kdf_ck(
             self.cks
         )
 
@@ -1507,9 +1313,7 @@ class DoubleRatchet:
             "t": message_type,
             "p": payload,
             "pad": secrets.token_hex(
-                secrets.randbelow(
-                    48
-                ) + 8
+                secrets.randbelow(48) + 8
             )
         }
 
@@ -1519,9 +1323,7 @@ class DoubleRatchet:
 
         encrypted = aead_encrypt(
             message_key,
-            canonical(
-                body
-            ),
+            canonical(body),
             aad
         )
 
@@ -1533,25 +1335,16 @@ class DoubleRatchet:
             )
         }
 
-    def decrypt(
-        self,
-        packet
-    ):
+    def decrypt(self, packet):
         header = packet.get(
             "header"
         ) or {}
 
         if (
-            header.get(
-                "v"
-            ) != PROTOCOL_VERSION or
-            header.get(
-                "sid"
-            ) != self.sid
+            header.get("v") != PROTOCOL_VERSION or
+            header.get("sid") != self.sid
         ):
-            raise ValueError(
-                "invalid ratchet header"
-            )
+            raise ValueError("invalid ratchet header")
 
         peer_dh = b64d(
             header.get(
@@ -1561,9 +1354,7 @@ class DoubleRatchet:
         )
 
         if len(peer_dh) != 32:
-            raise ValueError(
-                "invalid ratchet dh"
-            )
+            raise ValueError("invalid ratchet dh")
 
         n = int(
             header.get(
@@ -1580,20 +1371,16 @@ class DoubleRatchet:
         )
 
         if n < 0 or pn < 0:
-            raise ValueError(
-                "invalid ratchet counters"
-            )
+            raise ValueError("invalid ratchet counters")
 
         skipped_id = (
             f"{header['dh']}:{n}"
         )
 
         if skipped_id in self.skipped:
-            message_key = (
-                self.skipped.pop(
-                    skipped_id
-                )
-            )
+            message_key = self.skipped[
+                skipped_id
+            ]
 
             raw = aead_decrypt(
                 message_key,
@@ -1607,16 +1394,18 @@ class DoubleRatchet:
                 )
             )
 
+            self.skipped.pop(
+                skipped_id,
+                None
+            )
+
             return json.loads(
                 raw.decode()
             )
 
         tmp = self.copy()
 
-        if (
-            tmp.dhr_public !=
-            peer_dh
-        ):
+        if tmp.dhr_public != peer_dh:
             tmp.skip_message_keys(
                 pn
             )
@@ -1626,23 +1415,16 @@ class DoubleRatchet:
             )
 
         if n < tmp.nr:
-            raise ValueError(
-                "duplicate or replayed message"
-            )
+            raise ValueError("duplicate or replayed message")
 
         tmp.skip_message_keys(
             n
         )
 
         if tmp.ckr is None:
-            raise ValueError(
-                "receiving chain unavailable"
-            )
+            raise ValueError("receiving chain unavailable")
 
-        (
-            tmp.ckr,
-            message_key
-        ) = kdf_ck(
+        tmp.ckr, message_key = kdf_ck(
             tmp.ckr
         )
 
@@ -1678,22 +1460,13 @@ class DoubleRatchet:
 
 
 class Identity:
-    def __init__(
-        self,
-        ephemeral=False
-    ):
+    def __init__(self, ephemeral=False):
         self.ephemeral = ephemeral
 
         if ephemeral:
-            self.private = (
-                ed25519
-                .Ed25519PrivateKey
-                .generate()
-            )
+            self.private = ed25519.Ed25519PrivateKey.generate()
         else:
-            self.private = (
-                self.load_or_create()
-            )
+            self.private = self.load_or_create()
 
         self.public = (
             self.private
@@ -1720,11 +1493,7 @@ class Identity:
                 )
             )
 
-        private = (
-            ed25519
-            .Ed25519PrivateKey
-            .generate()
-        )
+        private = ed25519.Ed25519PrivateKey.generate()
 
         raw = private.private_bytes(
             Encoding.Raw,
@@ -1732,9 +1501,12 @@ class Identity:
             NoEncryption()
         )
 
-        IDENTITY_PATH.write_bytes(
-            raw
+        tmp = IDENTITY_PATH.with_suffix(
+            IDENTITY_PATH.suffix + ".tmp"
         )
+
+        tmp.write_bytes(raw)
+        os.replace(tmp, IDENTITY_PATH)
 
         if os.name != "nt":
             try:
@@ -1749,21 +1521,13 @@ class Identity:
 
 
 class DirectPeer:
-    def __init__(
-        self,
-        reader,
-        writer,
-        peer_id
-    ):
+    def __init__(self, reader, writer, peer_id):
         self.reader = reader
         self.writer = writer
         self.peer_id = peer_id
         self.lock = asyncio.Lock()
 
-    async def send(
-        self,
-        body
-    ):
+    async def send(self, body):
         async with self.lock:
             await write_frame(
                 self.writer,
@@ -1784,10 +1548,7 @@ class DirectPeer:
 
 
 class MessengerApp:
-    def __init__(
-        self,
-        loop
-    ):
+    def __init__(self, loop):
         self.loop = loop
         self.cfg = load_json(
             CONFIG_PATH,
@@ -1822,10 +1583,7 @@ class MessengerApp:
             self.cfg
         )
 
-        cfg["verified"] = (
-            self.verified
-        )
-
+        cfg["verified"] = self.verified
         cfg.pop(
             "proxy_password",
             None
@@ -1836,13 +1594,193 @@ class MessengerApp:
             cfg
         )
 
-    def add_history(
-        self,
-        peer,
-        sender,
-        content,
-        is_file=False
-    ):
+    def export_node_installers(self, port=7234):
+        if getattr(
+            sys,
+            "frozen",
+            False
+        ):
+            raise RuntimeError(
+                "Installer export requires running the source .py version."
+            )
+
+        source_path = Path(__file__).resolve()
+
+        if not source_path.exists():
+            raise FileNotFoundError(
+                str(source_path)
+            )
+
+        encoded = base64.b64encode(
+            source_path.read_bytes()
+        ).decode()
+
+        bat_chunks = [
+            encoded[i:i + 6800]
+            for i in range(
+                0,
+                len(encoded),
+                6800
+            )
+        ]
+
+        win_lines = [
+            "@echo off",
+            "chcp 65001 >nul",
+            "setlocal EnableExtensions",
+            "title Nios Node Installer",
+            "net session >nul 2>&1",
+            "if %errorlevel% neq 0 (",
+            "  powershell -NoProfile -ExecutionPolicy Bypass -Command \"Start-Process -FilePath '%~f0' -Verb RunAs\"",
+            "  exit /b",
+            ")",
+            "cd /d %~dp0",
+            f"set \"NIOS_PORT={int(port)}\"",
+            "echo [*] Preparing Nios Node...",
+            "if exist nios_node.b64 del /f /q nios_node.b64",
+            "if exist nios_node.py del /f /q nios_node.py"
+        ]
+
+        for chunk in bat_chunks:
+            win_lines.append(
+                f">>nios_node.b64 echo {chunk}"
+            )
+
+        win_lines += [
+            "echo [*] Restoring node source...",
+            "powershell -NoProfile -ExecutionPolicy Bypass -Command \"$b=[IO.File]::ReadAllText('nios_node.b64').Replace([Environment]::NewLine,'');[IO.File]::WriteAllBytes('nios_node.py',[Convert]::FromBase64String($b))\"",
+            "if %errorlevel% neq 0 (",
+            "  echo [!] Failed to restore node source.",
+            "  pause",
+            "  exit /b 1",
+            ")",
+            "del /f /q nios_node.b64",
+            "set \"PYCMD=\"",
+            "where py >nul 2>&1",
+            "if %errorlevel% equ 0 set \"PYCMD=py -3\"",
+            "if not defined PYCMD (",
+            "  where python >nul 2>&1",
+            "  if %errorlevel% equ 0 set \"PYCMD=python\"",
+            ")",
+            "if not defined PYCMD (",
+            "  echo [*] Python not found. Trying winget...",
+            "  where winget >nul 2>&1",
+            "  if %errorlevel% neq 0 (",
+            "    echo [!] Python and winget were not found.",
+            "    echo Install Python 3.11+ and run this installer again.",
+            "    pause",
+            "    exit /b 1",
+            "  )",
+            "  winget install -e --id Python.Python.3.12 --accept-source-agreements --accept-package-agreements",
+            "  if exist \"%LocalAppData%\\Programs\\Python\\Python312\\python.exe\" set \"PYCMD=\\\"%LocalAppData%\\Programs\\Python\\Python312\\python.exe\\\"\"",
+            "  if not defined PYCMD set \"PYCMD=py -3\"",
+            ")",
+            "echo [*] Installing cryptography...",
+            "call %PYCMD% -m pip install --upgrade pip",
+            "call %PYCMD% -m pip install cryptography",
+            "if %errorlevel% neq 0 (",
+            "  echo [!] Dependency installation failed.",
+            "  pause",
+            "  exit /b 1",
+            ")",
+            "echo [*] Configuring Windows Firewall...",
+            "netsh advfirewall firewall delete rule name=\"Nios Node TCP\" >nul 2>&1",
+            "netsh advfirewall firewall add rule name=\"Nios Node TCP\" dir=in action=allow protocol=TCP localport=%NIOS_PORT%",
+            "echo.",
+            "echo [+] Nios Node is ready.",
+            "echo [+] TCP Port: %NIOS_PORT%",
+            "echo [+] If this PC is behind a router, NAT/CGNAT may still prevent external access.",
+            "echo.",
+            "call %PYCMD% nios_node.py --node %NIOS_PORT%",
+            "echo.",
+            "echo [!] Node stopped.",
+            "pause"
+        ]
+
+        linux_lines = [
+            "#!/usr/bin/env bash",
+            "set -e",
+            'cd "$(dirname "$0")"',
+            f"NIOS_PORT={int(port)}",
+            'echo "[*] Preparing Nios Node..."',
+            "cat > nios_node.b64 <<'NIOS_BASE64'"
+        ]
+
+        linux_lines += [
+            encoded[i:i + 76]
+            for i in range(
+                0,
+                len(encoded),
+                76
+            )
+        ]
+
+        linux_lines += [
+            "NIOS_BASE64",
+            'base64 -d nios_node.b64 > nios_node.py',
+            "rm -f nios_node.b64",
+            'echo "[*] Checking Python..."',
+            'if ! command -v python3 >/dev/null 2>&1; then',
+            '  if command -v apt-get >/dev/null 2>&1; then',
+            '    sudo apt-get update',
+            '    sudo apt-get install -y python3 python3-pip',
+            '  elif command -v dnf >/dev/null 2>&1; then',
+            '    sudo dnf install -y python3 python3-pip',
+            '  elif command -v yum >/dev/null 2>&1; then',
+            '    sudo yum install -y python3 python3-pip',
+            '  elif command -v pacman >/dev/null 2>&1; then',
+            '    sudo pacman -Sy --noconfirm python python-pip',
+            '  else',
+            '    echo "[!] Unsupported package manager."',
+            '    exit 1',
+            '  fi',
+            'fi',
+            'echo "[*] Installing cryptography..."',
+            'python3 -m pip install --user cryptography 2>/dev/null || python3 -m pip install cryptography --break-system-packages 2>/dev/null || sudo python3 -m pip install cryptography',
+            'echo "[*] Configuring firewall..."',
+            'if command -v ufw >/dev/null 2>&1; then',
+            '  sudo ufw allow "$NIOS_PORT/tcp" || true',
+            'elif command -v firewall-cmd >/dev/null 2>&1; then',
+            '  sudo firewall-cmd --permanent --add-port="$NIOS_PORT/tcp" || true',
+            '  sudo firewall-cmd --reload || true',
+            'elif command -v iptables >/dev/null 2>&1; then',
+            '  sudo iptables -C INPUT -p tcp --dport "$NIOS_PORT" -j ACCEPT 2>/dev/null || sudo iptables -A INPUT -p tcp --dport "$NIOS_PORT" -j ACCEPT',
+            'fi',
+            'chmod 600 nios_node.py',
+            'echo ""',
+            'echo "[+] Nios Node is ready."',
+            'echo "[+] TCP Port: $NIOS_PORT"',
+            'echo "[+] NAT/CGNAT may still require router or provider configuration."',
+            'echo ""',
+            'exec python3 nios_node.py --node "$NIOS_PORT"'
+        ]
+
+        win_path = BASE / "deploy_node_win.bat"
+        lin_path = BASE / "deploy_node_linux.sh"
+
+        win_path.write_text(
+            "\r\n".join(win_lines),
+            encoding="utf-8"
+        )
+
+        lin_path.write_text(
+            "\n".join(linux_lines),
+            encoding="utf-8",
+            newline="\n"
+        )
+
+        if os.name != "nt":
+            try:
+                os.chmod(
+                    lin_path,
+                    0o755
+                )
+            except OSError:
+                pass
+
+        return win_path, lin_path
+
+    def add_history(self, peer, sender, content, is_file=False):
         with state_lock:
             self.history.setdefault(
                 peer,
@@ -1856,11 +1794,18 @@ class MessengerApp:
                 )
             })
 
-    def notify(
-        self,
-        text,
-        color=C_YELLOW
-    ):
+            if len(
+                self.history[
+                    peer
+                ]
+            ) > 500:
+                self.history[
+                    peer
+                ] = self.history[
+                    peer
+                ][-500:]
+
+    def notify(self, text, color=C_YELLOW):
         sys.stdout.write(
             f"\r\033[K"
             f"{color}"
@@ -1883,10 +1828,7 @@ class MessengerApp:
         ):
             return None
 
-        proxy["password"] = (
-            self.proxy_runtime_password
-        )
-
+        proxy["password"] = self.proxy_runtime_password
         return proxy
 
     async def start_p2p_listener(self):
@@ -1901,26 +1843,20 @@ class MessengerApp:
         )
 
         try:
-            self.p2p_server = (
-                await asyncio.start_server(
-                    self.handle_p2p_incoming,
-                    "0.0.0.0",
-                    wanted
-                )
+            self.p2p_server = await asyncio.start_server(
+                self.handle_p2p_incoming,
+                "0.0.0.0",
+                wanted
             )
 
         except OSError:
-            self.p2p_server = (
-                await asyncio.start_server(
-                    self.handle_p2p_incoming,
-                    "0.0.0.0",
-                    0
-                )
+            self.p2p_server = await asyncio.start_server(
+                self.handle_p2p_incoming,
+                "0.0.0.0",
+                0
             )
 
-        sock = self.p2p_server.sockets[
-            0
-        ]
+        sock = self.p2p_server.sockets[0]
 
         self.p2p_port = int(
             sock.getsockname()[1]
@@ -1944,13 +1880,7 @@ class MessengerApp:
 
         self.direct.clear()
 
-    async def connect_node(
-        self,
-        host,
-        port,
-        node_key_b64,
-        ephemeral=False
-    ):
+    async def connect_node(self, host, port, node_key_b64, ephemeral=False):
         await self.disconnect()
 
         self.identity = Identity(
@@ -1960,11 +1890,9 @@ class MessengerApp:
         if ephemeral:
             self.verified = {}
         else:
-            self.verified = (
-                self.cfg.get(
-                    "verified",
-                    {}
-                )
+            self.verified = self.cfg.get(
+                "verified",
+                {}
             )
 
         await self.start_p2p_listener()
@@ -1980,19 +1908,15 @@ class MessengerApp:
         )
 
         if len(node_public) != 32:
-            raise ValueError(
-                "invalid node key"
-            )
+            raise ValueError("invalid node key")
 
-        stream = (
-            await asyncio.wait_for(
-                node_client_handshake(
-                    reader,
-                    writer,
-                    node_public
-                ),
-                timeout=12
-            )
+        stream = await asyncio.wait_for(
+            node_client_handshake(
+                reader,
+                writer,
+                node_public
+            ),
+            timeout=12
         )
 
         await stream.send({
@@ -2004,19 +1928,13 @@ class MessengerApp:
             "p2p_port": self.p2p_port
         })
 
-        challenge = (
-            await asyncio.wait_for(
-                stream.recv(),
-                timeout=10
-            )
+        challenge = await asyncio.wait_for(
+            stream.recv(),
+            timeout=10
         )
 
-        if challenge.get(
-            "type"
-        ) != "challenge":
-            raise ConnectionError(
-                "node challenge missing"
-            )
+        if challenge.get("type") != "challenge":
+            raise ConnectionError("node challenge missing")
 
         signed = {
             "type": "node_auth",
@@ -2035,42 +1953,27 @@ class MessengerApp:
             )
         })
 
-        system = (
-            await asyncio.wait_for(
-                stream.recv(),
-                timeout=10
-            )
+        system = await asyncio.wait_for(
+            stream.recv(),
+            timeout=10
         )
 
-        if system.get(
-            "type"
-        ) != "system":
-            raise ConnectionError(
-                "node auth failed"
-            )
+        if system.get("type") != "system":
+            raise ConnectionError("node auth failed")
 
         self.node_stream = stream
         self.node_host = host
-        self.node_port = int(
-            port
-        )
+        self.node_port = int(port)
         self.node_key = node_key_b64
 
-        self.node_reader_task = (
-            asyncio.create_task(
-                self.node_reader()
-            )
+        self.node_reader_task = asyncio.create_task(
+            self.node_reader()
         )
 
         if not ephemeral:
             self.cfg["host"] = host
-            self.cfg["port"] = int(
-                port
-            )
-            self.cfg[
-                "node_key"
-            ] = node_key_b64
-
+            self.cfg["port"] = int(port)
+            self.cfg["node_key"] = node_key_b64
             self.save_cfg()
 
     async def disconnect(self):
@@ -2093,6 +1996,19 @@ class MessengerApp:
             self.node_stream = None
 
         await self.stop_p2p_listener()
+
+        for incoming in list(
+            self.incoming_files.values()
+        ):
+            try:
+                part = incoming.get(
+                    "part"
+                )
+
+                if part and Path(part).exists():
+                    Path(part).unlink()
+            except Exception:
+                pass
 
         with state_lock:
             self.chats.clear()
@@ -2124,6 +2040,12 @@ class MessengerApp:
                         ""
                     )
 
+                    if not isinstance(
+                        body,
+                        str
+                    ):
+                        continue
+
                     await self.handle_envelope(
                         peer,
                         json.loads(
@@ -2136,17 +2058,12 @@ class MessengerApp:
                         "req_id"
                     )
 
-                    future = (
-                        self.pending_routes.pop(
-                            request_id,
-                            None
-                        )
+                    future = self.pending_routes.pop(
+                        request_id,
+                        None
                     )
 
-                    if (
-                        future and
-                        not future.done()
-                    ):
+                    if future and not future.done():
                         future.set_result((
                             message.get(
                                 "host"
@@ -2158,38 +2075,28 @@ class MessengerApp:
 
                 elif typ == "delivery_error":
                     self.notify(
-                        (
-                            f"[!] Peer "
-                            f"{message.get('to')} "
-                            f"is offline."
-                        ),
+                        f"[!] Peer {message.get('to')} is offline.",
                         C_RED
                     )
 
         except asyncio.CancelledError:
             return
 
-        except Exception:
+        except Exception as exc:
             if self.node_stream:
                 self.notify(
-                    "[!] Node connection lost.",
+                    f"[!] Node connection lost: {exc}",
                     C_RED
                 )
 
             self.node_stream = None
 
-    async def get_route(
-        self,
-        peer
-    ):
+    async def get_route(self, peer):
         if not self.node_stream:
             return None
 
         request_id = uuid.uuid4().hex
-
-        future = (
-            self.loop.create_future()
-        )
+        future = self.loop.create_future()
 
         self.pending_routes[
             request_id
@@ -2202,11 +2109,9 @@ class MessengerApp:
                 "req_id": request_id
             })
 
-            host, port = (
-                await asyncio.wait_for(
-                    future,
-                    timeout=3
-                )
+            host, port = await asyncio.wait_for(
+                future,
+                timeout=3
             )
 
             if host and port:
@@ -2225,11 +2130,7 @@ class MessengerApp:
 
             return None
 
-    def verified_key_ok(
-        self,
-        peer,
-        pub_b64
-    ):
+    def verified_key_ok(self, peer, pub_b64):
         expected = self.verified.get(
             peer
         )
@@ -2239,12 +2140,7 @@ class MessengerApp:
             expected == pub_b64
         )
 
-    async def p2p_auth_outgoing(
-        self,
-        peer,
-        reader,
-        writer
-    ):
+    async def p2p_auth_outgoing(self, peer, reader, writer):
         nonce = secrets.token_hex(
             24
         )
@@ -2263,9 +2159,7 @@ class MessengerApp:
             )
         }
 
-        message = dict(
-            base
-        )
+        message = dict(base)
 
         message["sig"] = sign_obj(
             self.identity.private,
@@ -2278,22 +2172,16 @@ class MessengerApp:
             32 * 1024
         )
 
-        response = (
-            await asyncio.wait_for(
-                read_frame(
-                    reader,
-                    32 * 1024
-                ),
-                timeout=6
-            )
+        response = await asyncio.wait_for(
+            read_frame(
+                reader,
+                32 * 1024
+            ),
+            timeout=6
         )
 
-        if response.get(
-            "type"
-        ) != "p2p_auth2":
-            raise ConnectionError(
-                "invalid p2p response"
-            )
+        if response.get("type") != "p2p_auth2":
+            raise ConnectionError("invalid p2p response")
 
         pub = b64d(
             response.get(
@@ -2303,48 +2191,30 @@ class MessengerApp:
         )
 
         if len(pub) != 32:
-            raise ConnectionError(
-                "bad p2p identity"
-            )
+            raise ConnectionError("bad p2p identity")
 
         if (
-            peer_id_from_pub(
-                pub
-            ) != peer or
-            response.get(
-                "from"
-            ) != peer or
-            response.get(
-                "to"
-            ) != self.identity.peer_id
+            peer_id_from_pub(pub) != peer or
+            response.get("from") != peer or
+            response.get("to") != self.identity.peer_id
         ):
-            raise ConnectionError(
-                "p2p identity mismatch"
-            )
+            raise ConnectionError("p2p identity mismatch")
 
         if (
-            response.get(
-                "nonce1"
-            ) != nonce or
+            response.get("nonce1") != nonce or
             not now_ok(
                 response.get(
                     "ts"
                 )
             )
         ):
-            raise ConnectionError(
-                "p2p transcript mismatch"
-            )
+            raise ConnectionError("p2p transcript mismatch")
 
         if not self.verified_key_ok(
             peer,
-            b64e(
-                pub
-            )
+            b64e(pub)
         ):
-            raise ConnectionError(
-                "verified identity changed"
-            )
+            raise ConnectionError("verified identity changed")
 
         base2 = dict(
             response
@@ -2368,34 +2238,25 @@ class MessengerApp:
                 "nonce2"
             )
         )):
-            raise ConnectionError(
-                "p2p replay"
-            )
+            raise ConnectionError("p2p replay")
 
-    async def handle_p2p_incoming(
-        self,
-        reader,
-        writer
-    ):
+    async def handle_p2p_incoming(self, reader, writer):
         peer = None
 
         try:
-            message = (
-                await asyncio.wait_for(
-                    read_frame(
-                        reader,
-                        32 * 1024
-                    ),
-                    timeout=6
-                )
+            if not self.identity:
+                raise ConnectionError("not connected")
+
+            message = await asyncio.wait_for(
+                read_frame(
+                    reader,
+                    32 * 1024
+                ),
+                timeout=6
             )
 
-            if message.get(
-                "type"
-            ) != "p2p_auth1":
-                raise ConnectionError(
-                    "invalid p2p auth"
-                )
+            if message.get("type") != "p2p_auth1":
+                raise ConnectionError("invalid p2p auth")
 
             pub = b64d(
                 message.get(
@@ -2405,9 +2266,7 @@ class MessengerApp:
             )
 
             if len(pub) != 32:
-                raise ConnectionError(
-                    "bad identity"
-                )
+                raise ConnectionError("bad identity")
 
             peer = message.get(
                 "from",
@@ -2415,31 +2274,21 @@ class MessengerApp:
             )
 
             if (
-                message.get(
-                    "to"
-                ) != self.identity.peer_id or
-                peer_id_from_pub(
-                    pub
-                ) != peer or
+                message.get("to") != self.identity.peer_id or
+                peer_id_from_pub(pub) != peer or
                 not now_ok(
                     message.get(
                         "ts"
                     )
                 )
             ):
-                raise ConnectionError(
-                    "p2p auth mismatch"
-                )
+                raise ConnectionError("p2p auth mismatch")
 
             if not self.verified_key_ok(
                 peer,
-                b64e(
-                    pub
-                )
+                b64e(pub)
             ):
-                raise ConnectionError(
-                    "verified identity changed"
-                )
+                raise ConnectionError("verified identity changed")
 
             base = dict(
                 message
@@ -2463,9 +2312,7 @@ class MessengerApp:
                     "nonce"
                 )
             )):
-                raise ConnectionError(
-                    "p2p replay"
-                )
+                raise ConnectionError("p2p replay")
 
             nonce2 = secrets.token_hex(
                 24
@@ -2517,12 +2364,7 @@ class MessengerApp:
             except Exception:
                 pass
 
-    async def register_direct(
-        self,
-        peer,
-        reader,
-        writer
-    ):
+    async def register_direct(self, peer, reader, writer):
         old = self.direct.get(
             peer
         )
@@ -2560,12 +2402,8 @@ class MessengerApp:
                     MAX_RELAY_BODY
                 )
 
-                if frame.get(
-                    "type"
-                ) != "env":
-                    raise ValueError(
-                        "invalid p2p frame"
-                    )
+                if frame.get("type") != "env":
+                    raise ValueError("invalid p2p frame")
 
                 body = frame.get(
                     "body",
@@ -2579,12 +2417,9 @@ class MessengerApp:
                     ) or
                     len(
                         body.encode()
-                    ) >
-                    MAX_RELAY_BODY
+                    ) > MAX_RELAY_BODY
                 ):
-                    raise ValueError(
-                        "p2p body too large"
-                    )
+                    raise ValueError("p2p body too large")
 
                 await self.handle_envelope(
                     peer,
@@ -2597,11 +2432,7 @@ class MessengerApp:
             pass
 
         finally:
-            if (
-                self.direct.get(
-                    peer
-                ) is direct
-            ):
+            if self.direct.get(peer) is direct:
                 self.direct.pop(
                     peer,
                     None
@@ -2609,25 +2440,18 @@ class MessengerApp:
 
             await direct.close()
 
-    async def connect_direct(
-        self,
-        peer,
-        host,
-        port
-    ):
+    async def connect_direct(self, peer, host, port):
         if peer in self.direct:
             return True
 
         try:
-            reader, writer = (
-                await asyncio.wait_for(
-                    open_stream(
-                        host,
-                        int(port),
-                        self.proxy_config()
-                    ),
-                    timeout=4
-                )
+            reader, writer = await asyncio.wait_for(
+                open_stream(
+                    host,
+                    int(port),
+                    self.proxy_config()
+                ),
+                timeout=4
             )
 
             await asyncio.wait_for(
@@ -2647,12 +2471,12 @@ class MessengerApp:
                 )
             )
 
-            for _ in range(20):
+            for _ in range(30):
                 if peer in self.direct:
                     return True
 
                 await asyncio.sleep(
-                    0.01
+                    0.02
                 )
 
             return peer in self.direct
@@ -2660,18 +2484,13 @@ class MessengerApp:
         except Exception:
             return False
 
-    async def ensure_direct(
-        self,
-        peer
-    ):
+    async def ensure_direct(self, peer):
         if peer in self.direct:
             return True
 
-        blocked_until = (
-            self.direct_fail_until.get(
-                peer,
-                0
-            )
+        blocked_until = self.direct_fail_until.get(
+            peer,
+            0
         )
 
         if time.time() < blocked_until:
@@ -2701,25 +2520,15 @@ class MessengerApp:
 
         return success
 
-    async def send_envelope(
-        self,
-        peer,
-        envelope,
-        prefer_p2p=True
-    ):
+    async def send_envelope(self, peer, envelope, prefer_p2p=True):
         body = canonical(
             envelope
         ).decode()
 
-        if (
-            len(
-                body.encode()
-            ) >
-            MAX_RELAY_BODY
-        ):
-            raise ValueError(
-                "envelope too large"
-            )
+        if len(
+            body.encode()
+        ) > MAX_RELAY_BODY:
+            raise ValueError("envelope too large")
 
         if prefer_p2p:
             if peer in self.direct:
@@ -2757,9 +2566,7 @@ class MessengerApp:
                     )
 
         if not self.node_stream:
-            raise ConnectionError(
-                "no P2P and node unavailable"
-            )
+            raise ConnectionError("no P2P and node unavailable")
 
         await self.node_stream.send({
             "action": "relay",
@@ -2769,14 +2576,9 @@ class MessengerApp:
 
         return "node"
 
-    async def start_chat(
-        self,
-        peer
-    ):
+    async def start_chat(self, peer):
         if not self.identity:
-            raise RuntimeError(
-                "not connected"
-            )
+            raise RuntimeError("not connected")
 
         peer = peer.strip().upper()
 
@@ -2787,9 +2589,7 @@ class MessengerApp:
                 peer
             )
         ):
-            raise ValueError(
-                "PeerID must be 32 hex chars"
-            )
+            raise ValueError("PeerID must be 32 hex chars")
 
         with state_lock:
             existing = self.chats.get(
@@ -2807,15 +2607,8 @@ class MessengerApp:
             ):
                 return
 
-        ephemeral = (
-            x25519
-            .X25519PrivateKey
-            .generate()
-        )
-
-        nonce = secrets.token_hex(
-            24
-        )
+        ephemeral = x25519.X25519PrivateKey.generate()
+        nonce = secrets.token_hex(24)
 
         base = {
             "type": "hello",
@@ -2843,9 +2636,7 @@ class MessengerApp:
             base
         )
 
-        envelope[
-            "sig"
-        ] = sign_obj(
+        envelope["sig"] = sign_obj(
             self.identity.private,
             base
         )
@@ -2869,21 +2660,11 @@ class MessengerApp:
             envelope
         )
 
-    async def handle_hello(
-        self,
-        peer,
-        envelope
-    ):
+    async def handle_hello(self, peer, envelope):
         if (
-            envelope.get(
-                "from"
-            ) != peer or
-            envelope.get(
-                "to"
-            ) != self.identity.peer_id or
-            envelope.get(
-                "v"
-            ) != PROTOCOL_VERSION
+            envelope.get("from") != peer or
+            envelope.get("to") != self.identity.peer_id or
+            envelope.get("v") != PROTOCOL_VERSION
         ):
             return
 
@@ -2910,12 +2691,8 @@ class MessengerApp:
 
         if (
             len(public) != 32 or
-            len(
-                ephemeral_public
-            ) != 32 or
-            peer_id_from_pub(
-                public
-            ) != peer
+            len(ephemeral_public) != 32 or
+            peer_id_from_pub(public) != peer
         ):
             return
 
@@ -2963,10 +2740,7 @@ class MessengerApp:
                 }
 
             self.notify(
-                (
-                    f"[!!!] Verified key changed "
-                    f"for {peer}."
-                ),
+                f"[!!!] Verified key changed for {peer}.",
                 C_RED
             )
 
@@ -2979,31 +2753,15 @@ class MessengerApp:
 
             if (
                 current and
-                current.get(
-                    "status"
-                ) == "connecting" and
-                current.get(
-                    "role"
-                ) == "initiator"
+                current.get("status") == "connecting" and
+                current.get("role") == "initiator"
             ):
                 if self.identity.peer_id < peer:
                     return
 
-        response_ephemeral = (
-            x25519
-            .X25519PrivateKey
-            .generate()
-        )
-
-        ratchet_private = (
-            x25519
-            .X25519PrivateKey
-            .generate()
-        )
-
-        nonce2 = secrets.token_hex(
-            24
-        )
+        response_ephemeral = x25519.X25519PrivateKey.generate()
+        ratchet_private = x25519.X25519PrivateKey.generate()
+        nonce2 = secrets.token_hex(24)
 
         welcome_base = {
             "type": "welcome",
@@ -3041,55 +2799,40 @@ class MessengerApp:
             )
         }
 
-        shared = (
-            response_ephemeral
-            .exchange(
-                x25519
-                .X25519PublicKey
-                .from_public_bytes(
-                    ephemeral_public
-                )
+        shared = response_ephemeral.exchange(
+            x25519.X25519PublicKey.from_public_bytes(
+                ephemeral_public
             )
         )
 
         transcript = hashlib.sha256(
-            canonical(
-                base
-            ) +
-            canonical(
-                welcome_base
-            )
+            canonical(base) +
+            canonical(welcome_base)
         ).digest()
 
         shared_secret = hkdf(
             None,
             shared,
-            (
-                b"Nios-E2E-Init" +
-                transcript
-            )
+            b"Nios-E2E-Init-v1" +
+            transcript
         )
 
         sid = hashlib.sha256(
-            b"Nios-SID" +
+            b"Nios-SID-v1" +
             transcript
         ).hexdigest()[:24]
 
         sas_key = hkdf(
             None,
             shared_secret,
-            (
-                b"Nios-Stable-SAS" +
-                transcript
-            )
+            b"Nios-Stable-SAS-v1" +
+            transcript
         )
 
-        ratchet = (
-            DoubleRatchet.responder(
-                shared_secret,
-                ratchet_private,
-                sid
-            )
+        ratchet = DoubleRatchet.responder(
+            shared_secret,
+            ratchet_private,
+            sid
         )
 
         with state_lock:
@@ -3119,28 +2862,15 @@ class MessengerApp:
         )
 
         self.notify(
-            (
-                f"[+] Secure session created "
-                f"with {peer}."
-            ),
+            f"[+] Secure session created with {peer}.",
             C_GREEN
         )
 
-    async def handle_welcome(
-        self,
-        peer,
-        envelope
-    ):
+    async def handle_welcome(self, peer, envelope):
         if (
-            envelope.get(
-                "from"
-            ) != peer or
-            envelope.get(
-                "to"
-            ) != self.identity.peer_id or
-            envelope.get(
-                "v"
-            ) != PROTOCOL_VERSION
+            envelope.get("from") != peer or
+            envelope.get("to") != self.identity.peer_id or
+            envelope.get("v") != PROTOCOL_VERSION
         ):
             return
 
@@ -3158,32 +2888,16 @@ class MessengerApp:
 
         if (
             not state or
-            state.get(
-                "status"
-            ) != "connecting" or
-            state.get(
-                "role"
-            ) != "initiator"
+            state.get("status") != "connecting" or
+            state.get("role") != "initiator"
         ):
             return
 
         if (
-            envelope.get(
-                "init_nonce"
-            ) !=
-            state[
-                "hello"
-            ][
-                "nonce"
-            ] or
-            envelope.get(
-                "init_eph"
-            ) !=
-            state[
-                "hello"
-            ][
-                "eph"
-            ]
+            envelope.get("init_nonce") !=
+            state["hello"]["nonce"] or
+            envelope.get("init_eph") !=
+            state["hello"]["eph"]
         ):
             return
 
@@ -3210,15 +2924,9 @@ class MessengerApp:
 
         if (
             len(public) != 32 or
-            len(
-                response_ephemeral
-            ) != 32 or
-            len(
-                ratchet_public
-            ) != 32 or
-            peer_id_from_pub(
-                public
-            ) != peer
+            len(response_ephemeral) != 32 or
+            len(ratchet_public) != 32 or
+            peer_id_from_pub(public) != peer
         ):
             return
 
@@ -3266,67 +2974,50 @@ class MessengerApp:
                 }
 
             self.notify(
-                (
-                    f"[!!!] Verified key changed "
-                    f"for {peer}."
-                ),
+                f"[!!!] Verified key changed for {peer}.",
                 C_RED
             )
 
             return
 
-        shared = (
-            state[
-                "init_eph"
-            ].exchange(
-                x25519
-                .X25519PublicKey
-                .from_public_bytes(
-                    response_ephemeral
-                )
+        shared = state[
+            "init_eph"
+        ].exchange(
+            x25519.X25519PublicKey.from_public_bytes(
+                response_ephemeral
             )
         )
 
         transcript = hashlib.sha256(
             canonical(
-                state[
-                    "hello"
-                ]
+                state["hello"]
             ) +
-            canonical(
-                base
-            )
+            canonical(base)
         ).digest()
 
         shared_secret = hkdf(
             None,
             shared,
-            (
-                b"Nios-E2E-Init" +
-                transcript
-            )
+            b"Nios-E2E-Init-v1" +
+            transcript
         )
 
         sid = hashlib.sha256(
-            b"Nios-SID" +
+            b"Nios-SID-v1" +
             transcript
         ).hexdigest()[:24]
 
         sas_key = hkdf(
             None,
             shared_secret,
-            (
-                b"Nios-Stable-SAS" +
-                transcript
-            )
+            b"Nios-Stable-SAS-v1" +
+            transcript
         )
 
-        ratchet = (
-            DoubleRatchet.initiator(
-                shared_secret,
-                ratchet_public,
-                sid
-            )
+        ratchet = DoubleRatchet.initiator(
+            shared_secret,
+            ratchet_public,
+            sid
         )
 
         with state_lock:
@@ -3342,10 +3033,7 @@ class MessengerApp:
             }
 
         self.notify(
-            (
-                f"[+] Double Ratchet established "
-                f"with {peer}."
-            ),
+            f"[+] Double Ratchet established with {peer}.",
             C_GREEN
         )
 
@@ -3357,12 +3045,7 @@ class MessengerApp:
             }
         )
 
-    async def send_e2e(
-        self,
-        peer,
-        typ,
-        payload
-    ):
+    async def send_e2e(self, peer, typ, payload):
         with state_lock:
             state = self.chats.get(
                 peer
@@ -3370,13 +3053,9 @@ class MessengerApp:
 
             if (
                 not state or
-                state.get(
-                    "status"
-                ) != "secured"
+                state.get("status") != "secured"
             ):
-                raise RuntimeError(
-                    "chat is not secured"
-                )
+                raise RuntimeError("chat is not secured")
 
             packet = state[
                 "ratchet"
@@ -3390,11 +3069,7 @@ class MessengerApp:
             packet
         )
 
-    async def handle_dr(
-        self,
-        peer,
-        envelope
-    ):
+    async def handle_dr(self, peer, envelope):
         with state_lock:
             state = self.chats.get(
                 peer
@@ -3402,9 +3077,7 @@ class MessengerApp:
 
         if (
             not state or
-            state.get(
-                "status"
-            ) != "secured"
+            state.get("status") != "secured"
         ):
             return
 
@@ -3416,7 +3089,7 @@ class MessengerApp:
                     envelope
                 )
 
-        except Exception:
+        except Exception as exc:
             with state_lock:
                 if peer in self.chats:
                     self.chats[
@@ -3434,11 +3107,7 @@ class MessengerApp:
                 await direct.close()
 
             self.notify(
-                (
-                    f"[!!!] Ratchet validation failed "
-                    f"for {peer}. "
-                    f"Only this chat was blocked."
-                ),
+                f"[!!!] Ratchet validation failed for {peer}: {exc}",
                 C_RED
             )
 
@@ -3454,30 +3123,31 @@ class MessengerApp:
 
         if typ == "dr_init":
             self.notify(
-                (
-                    f"[+] Ratchet synchronized "
-                    f"with {peer}."
-                ),
+                f"[+] Ratchet synchronized with {peer}.",
                 C_GREEN
             )
 
             return
 
         if typ == "txt":
+            text = str(
+                payload
+            )
+
+            if len(
+                text.encode()
+            ) > MAX_TEXT:
+                return
+
             self.add_history(
                 peer,
                 peer,
-                str(
-                    payload
-                )
+                text
             )
 
             if self.active_peer != peer:
                 self.notify(
-                    (
-                        f"[!] New message "
-                        f"from {peer}"
-                    ),
+                    f"[!] New message from {peer}",
                     C_YELLOW
                 )
 
@@ -3513,11 +3183,7 @@ class MessengerApp:
                 payload
             )
 
-    async def handle_cmd(
-        self,
-        peer,
-        payload
-    ):
+    async def handle_cmd(self, peer, payload):
         if not isinstance(
             payload,
             dict
@@ -3580,20 +3246,14 @@ class MessengerApp:
                 self.add_history(
                     peer,
                     "System",
-                    (
-                        "In-band check matched. "
-                        "Manual SAS comparison is still required."
-                    )
+                    "In-band check matched. Manual SAS comparison is still required."
                 )
 
             else:
                 self.add_history(
                     peer,
                     "System",
-                    (
-                        "Encryption check mismatch. "
-                        "Chat blocked."
-                    )
+                    "Encryption check mismatch. Chat blocked."
                 )
 
                 with state_lock:
@@ -3604,18 +3264,11 @@ class MessengerApp:
                     ] = "compromised"
 
                 self.notify(
-                    (
-                        f"[!!!] Check mismatch "
-                        f"for {peer}."
-                    ),
+                    f"[!!!] Check mismatch for {peer}.",
                     C_RED
                 )
 
-    async def handle_file_start(
-        self,
-        peer,
-        payload
-    ):
+    async def handle_file_start(self, peer, payload):
         if peer not in self.verified:
             return
 
@@ -3665,9 +3318,7 @@ class MessengerApp:
             size < 0 or
             size > MAX_FILE_SIZE or
             chunks < 0 or
-            len(
-                sha256_value
-            ) != 64
+            len(sha256_value) != 64
         ):
             return
 
@@ -3676,9 +3327,7 @@ class MessengerApp:
         )
 
         part = Path(
-            str(
-                path
-            ) + ".part"
+            str(path) + ".part"
         )
 
         try:
@@ -3705,18 +3354,11 @@ class MessengerApp:
         }
 
         self.notify(
-            (
-                f"[*] Incoming file from {peer}: "
-                f"{name} ({size} bytes)"
-            ),
+            f"[*] Incoming file from {peer}: {name} ({size} bytes)",
             C_CYAN
         )
 
-    async def handle_file_chunk(
-        self,
-        peer,
-        payload
-    ):
+    async def handle_file_chunk(self, peer, payload):
         if peer not in self.verified:
             return
 
@@ -3768,55 +3410,39 @@ class MessengerApp:
 
             return
 
-        data = b64d(
-            payload.get(
-                "data",
-                ""
+        try:
+            data = b64d(
+                payload.get(
+                    "data",
+                    ""
+                )
             )
-        )
+        except Exception:
+            return
 
         if (
             len(data) > FILE_CHUNK or
-            state[
-                "written"
-            ] + len(data) >
-            state[
-                "size"
-            ]
+            state["written"] + len(data) > state["size"]
         ):
             return
 
         with open(
-            state[
-                "part"
-            ],
+            state["part"],
             "ab"
         ) as f:
-            f.write(
-                data
-            )
+            f.write(data)
 
-        state[
-            "hash"
-        ].update(
+        state["hash"].update(
             data
         )
 
-        state[
-            "written"
-        ] += len(
+        state["written"] += len(
             data
         )
 
-        state[
-            "index"
-        ] += 1
+        state["index"] += 1
 
-    async def handle_file_end(
-        self,
-        peer,
-        payload
-    ):
+    async def handle_file_end(self, peer, payload):
         if peer not in self.verified:
             return
 
@@ -3833,38 +3459,24 @@ class MessengerApp:
             )
         )
 
-        state = (
-            self.incoming_files.pop(
-                (
-                    peer,
-                    file_id
-                ),
-                None
-            )
+        state = self.incoming_files.pop(
+            (
+                peer,
+                file_id
+            ),
+            None
         )
 
         if not state:
             return
 
         good = (
-            state[
-                "written"
-            ] ==
-            state[
-                "size"
-            ] and
-            state[
-                "index"
-            ] ==
-            state[
-                "chunks"
-            ] and
-            state[
-                "hash"
-            ].hexdigest() ==
-            state[
-                "sha256"
-            ]
+            state["written"] == state["size"] and
+            state["index"] == state["chunks"] and
+            hmac.compare_digest(
+                state["hash"].hexdigest(),
+                state["sha256"]
+            )
         )
 
         if not good:
@@ -3876,47 +3488,30 @@ class MessengerApp:
                 pass
 
             self.notify(
-                (
-                    f"[!] File verification failed "
-                    f"from {peer}."
-                ),
+                f"[!] File verification failed from {peer}.",
                 C_RED
             )
 
             return
 
         os.replace(
-            state[
-                "part"
-            ],
-            state[
-                "path"
-            ]
+            state["part"],
+            state["path"]
         )
 
         self.add_history(
             peer,
             peer,
-            (
-                f"{state['path'].name} "
-                f"(saved to downloads)"
-            ),
+            f"{state['path'].name} (saved to downloads)",
             True
         )
 
         self.notify(
-            (
-                f"[+] File saved: "
-                f"{state['path']}"
-            ),
+            f"[+] File saved: {state['path']}",
             C_GREEN
         )
 
-    async def handle_envelope(
-        self,
-        peer,
-        envelope
-    ):
+    async def handle_envelope(self, peer, envelope):
         typ = envelope.get(
             "type"
         )
@@ -3940,20 +3535,18 @@ class MessengerApp:
                     envelope
                 )
 
-        except Exception:
+        except Exception as exc:
             self.notify(
-                (
-                    f"[!] Invalid packet "
-                    f"from {peer} dropped."
-                ),
+                f"[!] Invalid packet from {peer}: {exc}",
                 C_RED
             )
 
-    async def send_text(
-        self,
-        peer,
-        text
-    ):
+    async def send_text(self, peer, text):
+        if len(
+            text.encode()
+        ) > MAX_TEXT:
+            raise ValueError("text message too large")
+
         await self.send_e2e(
             peer,
             "txt",
@@ -3966,10 +3559,7 @@ class MessengerApp:
             text
         )
 
-    async def send_check(
-        self,
-        peer
-    ):
+    async def send_check(self, peer):
         with state_lock:
             state = self.chats.get(
                 peer
@@ -3977,29 +3567,20 @@ class MessengerApp:
 
             if (
                 not state or
-                state.get(
-                    "status"
-                ) != "secured"
+                state.get("status") != "secured"
             ):
-                raise RuntimeError(
-                    "chat not secured"
-                )
+                raise RuntimeError("chat not secured")
 
             token = b64e(
                 hashlib.sha256(
-                    state[
-                        "sas_key"
-                    ]
+                    state["sas_key"]
                 ).digest()[:8]
             )
 
         self.add_history(
             peer,
             "System",
-            (
-                "In-band check sent. "
-                "Manual SAS is still authoritative."
-            )
+            "In-band check sent. Manual SAS is still authoritative."
         )
 
         await self.send_e2e(
@@ -4011,38 +3592,22 @@ class MessengerApp:
             }
         )
 
-    async def send_file(
-        self,
-        peer,
-        path
-    ):
-        path = Path(
-            path
-        )
+    async def send_file(self, peer, path):
+        path = Path(path)
 
         if peer not in self.verified:
-            raise PermissionError(
-                "verify peer before file transfer"
-            )
+            raise PermissionError("verify peer before file transfer")
 
-        if (
-            not path.exists() or
-            not path.is_file()
-        ):
+        if not path.exists() or not path.is_file():
             raise FileNotFoundError(
-                str(
-                    path
-                )
+                str(path)
             )
 
         size = path.stat().st_size
 
         if size > MAX_FILE_SIZE:
             raise ValueError(
-                (
-                    f"file too large, max "
-                    f"{MAX_FILE_SIZE} bytes"
-                )
+                f"file too large, max {MAX_FILE_SIZE} bytes"
             )
 
         hasher = hashlib.sha256()
@@ -4111,6 +3676,21 @@ class MessengerApp:
 
                 index += 1
 
+                if total_chunks:
+                    pct = int(
+                        index *
+                        100 /
+                        total_chunks
+                    )
+
+                    print(
+                        f"\r{C_CYAN}"
+                        f"Sending {path.name}: {pct}%"
+                        f"{C_RESET}",
+                        end="",
+                        flush=True
+                    )
+
         await self.send_e2e(
             peer,
             "file_end",
@@ -4119,6 +3699,8 @@ class MessengerApp:
             }
         )
 
+        print()
+
         self.add_history(
             peer,
             self.identity.peer_id,
@@ -4126,12 +3708,7 @@ class MessengerApp:
             True
         )
 
-    async def manual_direct(
-        self,
-        peer,
-        host,
-        port
-    ):
+    async def manual_direct(self, peer, host, port):
         success = await self.connect_direct(
             peer,
             host,
@@ -4139,19 +3716,11 @@ class MessengerApp:
         )
 
         if not success:
-            raise ConnectionError(
-                "direct connection failed"
-            )
+            raise ConnectionError("direct connection failed")
 
-    async def start_embedded_node(
-        self,
-        port=7234
-    ):
+    async def start_embedded_node(self, port=7234):
         if self.embedded_node:
-            return (
-                self.embedded_node
-                .public_key_b64()
-            )
+            return self.embedded_node.public_key_b64()
 
         node = NodeServer()
 
@@ -4167,21 +3736,13 @@ class MessengerApp:
     async def stop_embedded_node(self):
         if self.embedded_node:
             await self.embedded_node.stop()
-
             self.embedded_node = None
 
 
-def run_coro(
-    loop,
-    coroutine,
-    timeout=None
-):
-    future = (
-        asyncio
-        .run_coroutine_threadsafe(
-            coroutine,
-            loop
-        )
+def run_coro(loop, coroutine, timeout=None):
+    future = asyncio.run_coroutine_threadsafe(
+        coroutine,
+        loop
     )
 
     return future.result(
@@ -4197,10 +3758,7 @@ def loop_thread(loop):
     loop.run_forever()
 
 
-def show_chat(
-    app,
-    peer
-):
+def show_chat(app, peer):
     clear_screen()
 
     with state_lock:
@@ -4229,9 +3787,7 @@ def show_chat(
             "peer_identity"
         )
 
-    verified = (
-        peer in app.verified
-    )
+    verified = peer in app.verified
 
     route = (
         "P2P"
@@ -4247,8 +3803,7 @@ def show_chat(
 
     print(
         f"Status: {status} | "
-        f"Verified: "
-        f"{'yes' if verified else 'no'} | "
+        f"Verified: {'yes' if verified else 'no'} | "
         f"Route: {route}"
     )
 
@@ -4285,17 +3840,13 @@ def show_chat(
     for message in history:
         if (
             app.identity and
-            message[
-                "from"
-            ] ==
+            message["from"] ==
             app.identity.peer_id
         ):
             name = "You"
             color = C_GREEN
 
-        elif message[
-            "from"
-        ] == "System":
+        elif message["from"] == "System":
             name = "System"
             color = C_YELLOW
 
@@ -4303,9 +3854,7 @@ def show_chat(
             name = "Peer"
             color = C_CYAN
 
-        if message[
-            "is_file"
-        ]:
+        if message["is_file"]:
             print(
                 f"{color}[{name}]:"
                 f"{C_RESET} "
@@ -4328,11 +3877,7 @@ def show_chat(
     )
 
 
-def chat_loop(
-    app,
-    loop,
-    peer
-):
+def chat_loop(app, loop, peer):
     app.active_peer = peer
 
     while True:
@@ -4386,12 +3931,8 @@ def chat_loop(
                 )
 
                 if (
-                    state.get(
-                        "status"
-                    ) != "secured" or
-                    not state.get(
-                        "peer_identity"
-                    )
+                    state.get("status") != "secured" or
+                    not state.get("peer_identity")
                 ):
                     success = False
 
@@ -4561,10 +4102,7 @@ def chat_loop(
     app.active_peer = None
 
 
-def session_menu(
-    app,
-    loop
-):
+def session_menu(app, loop):
     while app.node_stream:
         clear_screen()
 
@@ -4609,7 +4147,7 @@ def session_menu(
 
             print(
                 f"{C_YELLOW}"
-                f"The proxy provider can still "
+                f"The proxy itself can still "
                 f"see your source IP."
                 f"{C_RESET}"
             )
@@ -4716,8 +4254,7 @@ def session_menu(
 
             if (
                 selected.isdigit() and
-                int(selected) <
-                len(peers)
+                int(selected) < len(peers)
             ):
                 chat_loop(
                     app,
@@ -4739,28 +4276,27 @@ def session_menu(
             )
 
             print(
-                "Node transport is encrypted "
-                "and the node X25519 key is pinned."
+                "Node transport uses pinned X25519 + AES-GCM."
             )
 
             print(
-                "Peer handshakes use Ed25519 "
-                "authentication and ephemeral X25519."
+                "Peer identities use Ed25519 signatures."
             )
 
             print(
-                "Messages use a DH Double Ratchet "
-                "with separate send/receive chains."
+                "Initial E2E handshake uses ephemeral X25519."
             )
 
             print(
-                "Skipped out-of-order message keys "
-                "are bounded and one-time use."
+                "Messages use a DH Double Ratchet with separate send and receive chains."
             )
 
             print(
-                "SAS is stable for the whole session "
-                "and should be compared manually."
+                "Skipped message keys are bounded and one-time use."
+            )
+
+            print(
+                "SAS is stable for the current E2E session."
             )
 
             print(
@@ -4768,23 +4304,19 @@ def session_menu(
             )
 
             print(
-                "If NAT or firewall prevents inbound "
-                "TCP, relay fallback is automatic."
+                "If NAT, CGNAT or firewall prevents direct TCP, relay fallback is automatic."
             )
 
             print(
-                "Direct P2P reveals network endpoints "
-                "to the other peer."
+                "Direct P2P reveals the endpoints to each other."
             )
 
             print(
-                "SOCKS5 can hide your direct address "
-                "from the node, but the proxy sees it."
+                "SOCKS5 can hide your direct connection IP from the node, but the proxy sees it."
             )
 
             print(
-                "This protocol is custom and has not "
-                "received an independent security audit."
+                "This protocol is custom and has not received an independent cryptographic audit."
             )
 
             input(
@@ -4816,29 +4348,25 @@ def proxy_menu(app):
     )
 
     print(
-        "Use only a proxy you are permitted to use."
+        "Use only a SOCKS5 proxy you are legally permitted to use."
     )
 
     print(
-        "The node will normally see the proxy exit IP "
-        "instead of your direct connection IP."
+        "The node will normally see the proxy connection IP instead of your direct IP."
     )
 
     print(
-        "The proxy itself can see your source IP "
-        "and the destination."
+        "The proxy itself can still see your source IP and destination."
     )
 
     print(
-        "This is privacy routing, not anonymity.\n"
+        "This improves network privacy from the node; it does not provide anonymity.\n"
     )
 
     enabled = input(
-        (
-            f"Enable SOCKS5? "
-            f"[{'y' if current.get('enabled') else 'n'}] "
-            f"(y/n): "
-        )
+        f"Enable SOCKS5? "
+        f"[{'y' if current.get('enabled') else 'n'}] "
+        f"(y/n): "
     ).strip().lower()
 
     if enabled not in {
@@ -4861,32 +4389,24 @@ def proxy_menu(app):
         }
 
         app.proxy_runtime_password = ""
-
         app.save_cfg()
-
         return
 
     host = input(
-        (
-            f"Proxy host "
-            f"[{current.get('host', '127.0.0.1')}]: "
-        )
+        f"Proxy host "
+        f"[{current.get('host', '127.0.0.1')}]: "
     ).strip() or current.get(
         "host",
         "127.0.0.1"
     )
 
     port_input = input(
-        (
-            f"Proxy port "
-            f"[{current.get('port', 1080)}]: "
-        )
+        f"Proxy port "
+        f"[{current.get('port', 1080)}]: "
     ).strip()
 
     port = (
-        int(
-            port_input
-        )
+        int(port_input)
         if port_input
         else int(
             current.get(
@@ -4897,25 +4417,19 @@ def proxy_menu(app):
     )
 
     username = input(
-        (
-            f"Username "
-            f"[{current.get('username', '')}]: "
-        )
+        f"Username "
+        f"[{current.get('username', '')}]: "
     ).strip() or current.get(
         "username",
         ""
     )
 
     password = input(
-        (
-            "Password "
-            "(kept only in memory, blank if none): "
-        )
+        "Password "
+        "(kept only in memory, blank if none): "
     )
 
-    app.proxy_runtime_password = (
-        password
-    )
+    app.proxy_runtime_password = password
 
     app.cfg[
         "proxy"
@@ -4929,9 +4443,7 @@ def proxy_menu(app):
     app.save_cfg()
 
 
-async def standalone_node(
-    port
-):
+async def standalone_node(port):
     node = NodeServer()
 
     await node.start(
@@ -4988,9 +4500,7 @@ def main():
 
     thread = threading.Thread(
         target=loop_thread,
-        args=(
-            loop,
-        ),
+        args=(loop,),
         daemon=True
     )
 
@@ -5026,11 +4536,15 @@ def main():
         )
 
         print(
-            "4. SOCKS5 privacy settings"
+            "4. Create node installers"
         )
 
         print(
-            "5. Exit"
+            "5. SOCKS5 privacy settings"
+        )
+
+        print(
+            "6. Exit"
         )
 
         if app.embedded_node:
@@ -5048,9 +4562,7 @@ def main():
             "1",
             "2"
         }:
-            ephemeral = (
-                choice == "2"
-            )
+            ephemeral = choice == "2"
 
             saved_host = app.cfg.get(
                 "host",
@@ -5076,13 +4588,9 @@ def main():
             ).strip()
 
             port = (
-                int(
-                    port_input
-                )
+                int(port_input)
                 if port_input
-                else int(
-                    saved_port
-                )
+                else int(saved_port)
             )
 
             display_key = (
@@ -5092,10 +4600,8 @@ def main():
             )
 
             key = input(
-                (
-                    f"Node key "
-                    f"[{display_key}]: "
-                )
+                f"Node key "
+                f"[{display_key}]: "
             ).strip() or saved_key
 
             if not host or not key:
@@ -5117,19 +4623,12 @@ def main():
             )
 
             if (
-                proxy.get(
-                    "enabled"
-                ) and
-                proxy.get(
-                    "username"
-                ) and
+                proxy.get("enabled") and
+                proxy.get("username") and
                 not app.proxy_runtime_password
             ):
                 app.proxy_runtime_password = input(
-                    (
-                        "SOCKS5 password "
-                        "for this run: "
-                    )
+                    "SOCKS5 password for this run: "
                 )
 
             try:
@@ -5176,9 +4675,7 @@ def main():
             ).strip()
 
             port = (
-                int(
-                    port_input
-                )
+                int(port_input)
                 if port_input
                 else 7234
             )
@@ -5211,11 +4708,7 @@ def main():
                 )
 
                 print(
-                    (
-                        "For remote users the node port "
-                        "must still be reachable from "
-                        "their network."
-                    )
+                    "For remote users the port must be reachable from their network."
                 )
 
             except Exception as error:
@@ -5230,6 +4723,64 @@ def main():
             )
 
         elif choice == "4":
+            port_input = input(
+                "Node port for installers [7234]: "
+            ).strip()
+
+            port = (
+                int(port_input)
+                if port_input
+                else 7234
+            )
+
+            try:
+                win_path, lin_path = app.export_node_installers(
+                    port
+                )
+
+                print(
+                    f"{C_GREEN}"
+                    f"[+] Installers created."
+                    f"{C_RESET}\n"
+                )
+
+                print(
+                    f"Windows: {win_path}"
+                )
+
+                print(
+                    f"Linux:   {lin_path}"
+                )
+
+                print(
+                    "\nThe full server-capable source is embedded inside both installers."
+                )
+
+                print(
+                    "Windows BAT requests administrator rights, installs cryptography, opens the firewall port and launches the node."
+                )
+
+                print(
+                    "Linux SH installs Python/pip if needed, installs cryptography, attempts firewall configuration and launches the node."
+                )
+
+                print(
+                    "Router NAT or CGNAT cannot be fixed automatically by these scripts."
+                )
+
+            except Exception as error:
+                print(
+                    f"{C_RED}"
+                    f"Export failed: "
+                    f"{error}"
+                    f"{C_RESET}"
+                )
+
+            input(
+                "\nEnter..."
+            )
+
+        elif choice == "5":
             try:
                 proxy_menu(
                     app
@@ -5246,7 +4797,7 @@ def main():
                     "Enter..."
                 )
 
-        elif choice == "5":
+        elif choice == "6":
             try:
                 run_coro(
                     loop,
