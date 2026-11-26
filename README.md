@@ -29,6 +29,8 @@ To start chatting, enter the node's connection details. You can connect using th
 | **IP Address** | `38.87.116.2` |
 | **Port** | `7234` *(Default port)* |
 | **Access Key** | `PW2ECwqcuj6AVjNyL5Z65mMppF0I749dMVrtc42F/wA=` |
+> Node is not active
+
 
 #### 💬 How to Start Messaging:
 1. **Copy Your ID:** Once connected, copy your unique ID from the interface.
